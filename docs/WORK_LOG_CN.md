@@ -54,7 +54,7 @@
 ### 验证
 
 - 调优建议器定向 unit 测试、配置包测试、前端 typecheck/i18n/生产构建通过；Bedrock、RPM/隐私、Claude/Codex、Gemini、CSV 与请求体超时定向测试通过。
-- `make build` 通过；`make test` 中 `go test ./...` 通过，但本机缺少 `golangci-lint` 命令导致后续步骤失败；另行运行 `make test-frontend` 通过（30 文件、577 测试），`govulncheck ./...` 报告 0 个可达漏洞。CI 同版本 `golangci-lint v2.14.0` 容器重跑通过（0 issues）。
+- `make build` 通过；`make test` 中 `go test ./...` 通过，但本机缺少 `golangci-lint` 命令导致后续步骤失败；另行运行 `make test-frontend` 通过（30 文件、577 测试），`govulncheck ./...` 报告 0 个可达漏洞。CI 同版本 `golangci-lint v2.14.0` 容器重跑通过（0 issues）。Antigravity 响应限制追加后重新运行后端 `go test ./...` 和 CI 同版本 lint 均通过。
 
 ### 产出
 

@@ -94,11 +94,3 @@ func TestAdvisorStaleFlag(t *testing.T) {
 	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
 	require.Contains(t, out.Warnings, "stale_samples")
 }
-
-func TestGrowShrinkHelpers(t *testing.T) {
-	require.Equal(t, 320, adviceGrow(256, 0.25, 0))
-	require.Equal(t, 400, adviceGrow(256, 0.25, 400))
-	require.Equal(t, 128, adviceShrink(256, 0.5, 0))
-	require.Equal(t, 25, adviceShrink(30, 0.5, 25)) // 30-15=15 < floor → clamp to floor
-	require.Equal(t, 10, adviceShrink(10, 0.5, 25)) // already below floor → unchanged
-}

@@ -155,11 +155,16 @@ func (a *OpsResourceTuningAdvisor) Advise(
 		return out
 	}
 
+	// The historical metrics lack a collector identity, verified dependency
+	// budgets and a representative observation window. They cannot establish
+	// a safe pool size; do not expose the experimental numeric heuristics as
+	// changes that administrators can apply.
+	out.Warnings = append(out.Warnings, "capacity_unverified")
 	out.Items = append(out.Items,
-		a.dbOpenAdvice(usables, current),
-		a.dbIdleAdvice(usables, current),
-		a.redisPoolAdvice(usables, current),
-		a.redisIdleAdvice(usables, current),
+		a.insufficient("db_max_open_conns", current.DBMaxOpenConns, "capacity and observation window unverified"),
+		a.insufficient("db_max_idle_conns", current.DBMaxIdleConns, "capacity and observation window unverified"),
+		a.insufficient("redis_pool_size", current.RedisPoolSize, "capacity and observation window unverified"),
+		a.insufficient("redis_min_idle_conns", current.RedisMinIdleConns, "capacity and observation window unverified"),
 	)
 	return out
 }

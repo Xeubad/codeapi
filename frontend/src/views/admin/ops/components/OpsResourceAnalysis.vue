@@ -227,7 +227,7 @@ function candidateClass(it: { action: string }): string {
 // 一键填充：把建议候选写进表单，仍需人工确认 + step-up 后保存
 function applyAdvice() {
   if (!tuning.value?.advice) return
-  const next = { ...form.value }
+  const next = { ...(tuning.value.managed ?? tuning.value.running) }
   for (const it of tuning.value.advice.items) {
     if (it.action === 'increase' || it.action === 'decrease') {
       next[it.key] = it.candidate

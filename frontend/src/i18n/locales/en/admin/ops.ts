@@ -49,6 +49,7 @@ export default {
         action_keep: 'Keep',
         action_unchanged: 'Same as current',
         action_insufficient: 'Insufficient data',
+        warn_capacity_unverified: 'Dependency capacity and observation window are unverified; no parameter recommendations are available.',
         warn_pending_restart: 'A managed override is pending restart; re-evaluate afterwards',
         warn_insufficient_samples: 'Not enough samples; advice is informational only',
         warn_stale_samples: 'Samples are stale; advice may not reflect current load',

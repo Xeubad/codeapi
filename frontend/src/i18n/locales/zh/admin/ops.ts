@@ -49,6 +49,7 @@ export default {
         action_keep: '保持',
         action_unchanged: '与当前一致',
         action_insufficient: '样本不足',
+        warn_capacity_unverified: '依赖容量与观察窗口尚未验证，暂不提供参数建议。',
         warn_pending_restart: '有待生效的托管参数，重启后再评估',
         warn_insufficient_samples: '采样不足，建议仅供参考',
         warn_stale_samples: '采样时间过旧，建议可能不反映当前负载',

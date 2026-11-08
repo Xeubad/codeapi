@@ -63,56 +63,6 @@ func TestAdvisorInsufficientWhenFewSamples(t *testing.T) {
 	}
 }
 
-func TestAdvisorIncreasesDBOpenOnWaitEvents(t *testing.T) {
-	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 200, 56, 30, 20, 5, true, true) // waiting delta ≥10% of 256
-	})
-	adv := NewOpsResourceTuningAdvisor()
-	adv.now = advisorNow
-	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
-	it := itemByKey(&out, "db_max_open_conns")
-	require.Equal(t, OpsAdviceIncrease, it.Action)
-	require.Greater(t, it.Candidate, it.Current)
-}
-
-func TestAdvisorIncreasesDBOpenOnSustainedNearLimit(t *testing.T) {
-	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 220, 20, 0, 20, 5, true, true) // 240/256 ≈ 94%
-	})
-	adv := NewOpsResourceTuningAdvisor()
-	adv.now = advisorNow
-	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
-	it := itemByKey(&out, "db_max_open_conns")
-	require.Equal(t, OpsAdviceIncrease, it.Action)
-	require.GreaterOrEqual(t, it.Candidate, 256+2)
-}
-
-func TestAdvisorDecreasesOnSustainedLowUsage(t *testing.T) {
-	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 5, 10, 0, 30, 25, true, true) // 15/256 ≈ 6%; 30/1024 ≈ 3%
-	})
-	adv := NewOpsResourceTuningAdvisor()
-	adv.now = advisorNow
-	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
-	it := itemByKey(&out, "db_max_open_conns")
-	require.Equal(t, OpsAdviceDecrease, it.Action)
-	require.Less(t, it.Candidate, it.Current)
-	rp := itemByKey(&out, "redis_pool_size")
-	require.Equal(t, OpsAdviceDecrease, rp.Action)
-	require.Less(t, rp.Candidate, rp.Current)
-}
-
-func TestAdvisorKeepsWithinBand(t *testing.T) {
-	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 100, 60, 0, 400, 200, true, true)
-	})
-	adv := NewOpsResourceTuningAdvisor()
-	adv.now = advisorNow
-	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
-	require.Equal(t, OpsAdviceKeep, itemByKey(&out, "db_max_open_conns").Action)
-	require.Equal(t, OpsAdviceKeep, itemByKey(&out, "redis_pool_size").Action)
-}
-
 func TestAdvisorSuppressesOnUnhealthyDeps(t *testing.T) {
 	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
 		return makeSample(at, 220, 20, 50, 20, 5, false, true)
@@ -143,24 +93,6 @@ func TestAdvisorStaleFlag(t *testing.T) {
 	adv.now = advisorNow
 	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
 	require.Contains(t, out.Warnings, "stale_samples")
-}
-
-func TestAdvisorDBIdleShrinkFloor(t *testing.T) {
-	// idle saturated at 128 but minUsed=30 << 20% of 256 → shrink toward floor 25
-	samples := windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 15, 15, 0, 20, 5, true, true) // used=30, idle=15? idle must be ≥ curIdle*0.9 for saturation
-	})
-	_ = samples
-	// Craft explicitly: idle observed 120 > 128*0.9 requires idle>115; DBConnIdle field is pool idle.
-	samples = windowSamples(t, 6, func(at time.Time) OpsSystemMetricsSnapshot {
-		return makeSample(at, 5, 120, 0, 20, 5, true, true) // used=125? no: used=active+idle=125
-	})
-	adv := NewOpsResourceTuningAdvisor()
-	adv.now = advisorNow
-	out := adv.Advise(samples, OpsTuningPoolValues{DBMaxOpenConns: 256, DBMaxIdleConns: 128, RedisPoolSize: 1024, RedisMinIdleConns: 128}, nil)
-	it := itemByKey(&out, "db_max_idle_conns")
-	// used=125 → 125/256≈49% not <20%, so persistentHeadroom fails → keep.
-	require.Equal(t, OpsAdviceKeep, it.Action)
 }
 
 func TestGrowShrinkHelpers(t *testing.T) {

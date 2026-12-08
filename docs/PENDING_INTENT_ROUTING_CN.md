@@ -1,6 +1,6 @@
 # 待定：意图路由（Intent Routing）详细设计 — 暂缓项
 
-> 状态：**待定文档，暂不实现**。等上游聚合（Upstream Hub，见 [UPSTREAM_HUB_DESIGN_CN.md](./UPSTREAM_HUB_DESIGN_CN.md)）真实上游连通性跑通后再启动本项设计。
+> 状态：**待定文档，暂不实现**。需先重新确认触发条件与架构边界；上游聚合现状见 [UPSTREAM_HUB_DESIGN_CN.md](./UPSTREAM_HUB_DESIGN_CN.md)。
 > 决策来源：2026-10-24，管理员确认意图路由从 MVP 拆出，放置在网关**后置**，由管理员人工配置；不绑定 Jev，分类器可插拔。
 > 本文由仓库外 `sub2api-demo/PENDING_INTENT_ROUTING.md` 提炼迁入。
 

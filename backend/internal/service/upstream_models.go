@@ -54,9 +54,19 @@ type UpstreamModelMetadataSnapshot struct {
 }
 
 type UpstreamModelCatalog struct {
-	Models   []string                         `json:"models"`
-	Metadata map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
-	Warnings []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
+	Models               []string                         `json:"models"`
+	Metadata             map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
+	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
+	DiscoverySource      string                           `json:"discovery_source,omitempty"`
+	GrokModelDiagnostics *GrokModelDiagnostics            `json:"grok_model_diagnostics,omitempty"`
+}
+
+// upstreamModelListFetchResult is the live model list plus an optional Grok
+// observation. Non-Grok fetches leave the observation nil.
+type upstreamModelListFetchResult struct {
+	Models          []string
+	Body            []byte
+	GrokObservation *GrokCatalogObservation
 }
 
 type UpstreamModelSyncWarning struct {
@@ -200,7 +210,7 @@ func newUpstreamModelSyncInternalError(message string, err error) error {
 // FetchUpstreamSupportedModels fetches only live model IDs. The admin sync path
 // uses SyncUpstreamModelCatalog so capability metadata can also be persisted.
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
-	models, _, err := s.fetchUpstreamModelList(ctx, account, true)
+	models, _, err := s.fetchUpstreamModelList(ctx, account)
 	return models, err
 }
 
@@ -214,12 +224,31 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // snapshot. When no model is complete, the existing account snapshot is left
 // untouched.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
-	models, body, err := s.fetchUpstreamModelList(ctx, account, false)
+	fetched, err := s.fetchUpstreamModelListWithObservation(ctx, account)
+	var (
+		models          []string
+		body            []byte
+		grokObservation *GrokCatalogObservation
+	)
+	if fetched != nil {
+		models = fetched.Models
+		body = fetched.Body
+		grokObservation = fetched.GrokObservation
+	}
 	liveListAvailable := err == nil
 	if err != nil {
 		configuredModels := configuredUpstreamModelsForCapabilitySync(account)
 		if !upstreamModelListEndpointUnsupported(err) || len(configuredModels) == 0 {
+			s.keepGrokCatalogFailure(ctx, account, grokObservation)
 			return nil, err
+		}
+		if grokObservation != nil {
+			grokObservation.Attempt.Status = grokCatalogStatusConfiguredFallback
+			grokObservation.Attempt.ErrorCode = "http_error"
+			grokObservation.Models = nil
+		}
+		if saveErr := s.saveGrokCatalogObservation(ctx, account, grokObservation); saveErr != nil {
+			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model catalog", saveErr)
 		}
 		models = configuredModels
 		body = nil
@@ -229,8 +258,21 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			"status_code", upstreamModelSyncStatusCode(err),
 			"model_count", len(models),
 		)
+	} else if saveErr := s.saveGrokCatalogObservation(ctx, account, grokObservation); saveErr != nil {
+		return nil, newUpstreamModelSyncInternalError("Failed to save upstream model catalog", saveErr)
 	}
 	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata)}
+	if account != nil && account.IsGrok() {
+		if grokObservation != nil && grokObservation.Attempt.Status == grokCatalogStatusConfiguredFallback {
+			catalog.DiscoverySource = "configured_fallback"
+			catalog.Warnings = append(catalog.Warnings, UpstreamModelSyncWarning{
+				Code:    "grok_model_catalog_configured_fallback",
+				Message: "The upstream model list was unavailable; configured IDs were used only for capability enrichment.",
+			})
+		} else if liveListAvailable {
+			catalog.DiscoverySource = "upstream"
+		}
+	}
 	if len(body) > 0 {
 		_, directMetadata, parseErr := extractUpstreamModelCatalog(body, account != nil && account.IsGrok())
 		if parseErr == nil {
@@ -642,7 +684,10 @@ func upstreamModelRegistryBaseURL(account *Account) string {
 	case account.IsGemini():
 		return account.GetGeminiBaseURL(geminicli.AIStudioBaseURL)
 	case account.IsAnthropic():
-		return account.GetBaseURL()
+		if baseURL := strings.TrimSpace(account.GetCredential("base_url")); baseURL != "" {
+			return baseURL
+		}
+		return "https://api.anthropic.com"
 	case account.Platform == PlatformAntigravity:
 		return account.GetGeminiBaseURL(geminicli.AIStudioBaseURL)
 	default:
@@ -693,10 +738,18 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac
 	}
 	providerID := ""
 	switch host {
+	case "api.anthropic.com":
+		providerID = "anthropic"
 	case "api.openai.com", "chatgpt.com":
 		providerID = "openai"
 	case "opencode.ai":
 		providerID = "opencode-go"
+	case "ollama.com", "www.ollama.com":
+		// 实测 models.dev registry（api.json）：provider ID 是 `ollama-cloud`
+		// （不是 "ollama"），且其 api 字段为 https://ollama.com/v1 —— 常规
+		// base 走上方 API-URL 匹配即可命中；本 case 兜底 registry 形态漂移
+		// （api 字段缺失/变更）或非常规路径形式，避免官方 host 静默丢元数据。
+		providerID = "ollama-cloud"
 	default:
 		return modelsDevProvider{}, false
 	}
@@ -708,134 +761,6 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac
 		provider.ID = providerID
 	}
 	return provider, true
-}
-
-// upstreamCatalogProviderIDsByPlatform 把平台映射到 models.dev 的 provider id。
-// 上游不提供 /models（很多中转站只实现 /v1/messages）或探测失败时，用它给出
-// 候选模型清单（magpie 的「目录兜底，picker 永不为空」思路）。
-var upstreamCatalogProviderIDsByPlatform = map[string][]string{
-	PlatformOpenAI:    {"openai"},
-	PlatformAnthropic: {"anthropic"},
-	PlatformDeepseek:  {"deepseek"},
-	PlatformZhipu:     {"zhipuai", "zhipuai-coding-plan"},
-	PlatformKimi:      {"moonshotai", "moonshotai-cn", "kimi-code-plan-global", "kimi-code-plan-cn"},
-	PlatformMiniMax:   {"minimax", "minimax-cn", "minimax-coding-plan", "minimax-cn-coding-plan"},
-}
-
-// SuggestUpstreamModelsFromCatalog 在拿不到上游模型列表时给出 models.dev 目录候选。
-// 先按 base_url 精确匹配供应商，再按平台 id 兜底；结果只是候选，需管理员核对勾选。
-func (s *AccountTestService) SuggestUpstreamModelsFromCatalog(ctx context.Context, account *Account) ([]string, error) {
-	if s == nil || account == nil {
-		return nil, errors.New("account is required")
-	}
-	registry, err := s.fetchModelsDevRegistry(ctx, account)
-	if err != nil {
-		return nil, err
-	}
-	baseURL := account.GetOpenAIFormatBaseURL()
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = account.GetCredential("base_url")
-	}
-	providers := make([]modelsDevProvider, 0, 2)
-	if provider, ok := matchModelsDevProvider(registry, baseURL); ok {
-		providers = append(providers, provider)
-	}
-	for _, providerID := range upstreamCatalogProviderIDsByPlatform[account.Platform] {
-		if provider, ok := registry[providerID]; ok {
-			providers = append(providers, provider)
-		}
-	}
-	seen := make(map[string]struct{})
-	models := make([]string, 0)
-	for _, provider := range providers {
-		for modelID := range provider.Models {
-			modelID = strings.TrimSpace(modelID)
-			if modelID == "" {
-				continue
-			}
-			if _, ok := seen[modelID]; ok {
-				continue
-			}
-			seen[modelID] = struct{}{}
-			models = append(models, modelID)
-		}
-	}
-	if len(models) == 0 {
-		return nil, fmt.Errorf("no catalog entry for platform %s", account.Platform)
-	}
-	sort.Strings(models)
-	return models, nil
-}
-
-// UpstreamBaseURLLatency 是一个候选接入地址的测速结果。
-type UpstreamBaseURLLatency struct {
-	URL        string `json:"url"`
-	OK         bool   `json:"ok"`
-	LatencyMS  int64  `json:"latency_ms"`
-	StatusCode int    `json:"status_code,omitempty"`
-	Error      string `json:"error,omitempty"`
-}
-
-const (
-	upstreamBaseURLMeasureTimeout = 10 * time.Second
-	upstreamBaseURLMeasureLimit   = 10
-)
-
-// MeasureBaseURLLatencies 并发测每个候选地址：拿到任意 HTTP 响应即算可达（401/404 也算，
-// 说明网络通），只记录耗时；传输错误算失败。结果按输入顺序返回。
-func (s *AccountTestService) MeasureBaseURLLatencies(ctx context.Context, account *Account, urls []string) []UpstreamBaseURLLatency {
-	results := make([]UpstreamBaseURLLatency, len(urls))
-	if s == nil || account == nil {
-		for i, u := range urls {
-			results[i] = UpstreamBaseURLLatency{URL: u, Error: "account test service is not configured"}
-		}
-		return results
-	}
-	if len(urls) > upstreamBaseURLMeasureLimit {
-		urls = urls[:upstreamBaseURLMeasureLimit]
-		results = results[:upstreamBaseURLMeasureLimit]
-	}
-	var wg sync.WaitGroup
-	for i, rawURL := range urls {
-		wg.Add(1)
-		go func(index int, candidate string) {
-			defer wg.Done()
-			results[index] = s.measureBaseURLLatency(ctx, account, candidate)
-		}(i, rawURL)
-	}
-	wg.Wait()
-	return results
-}
-
-// measureBaseURLLatency 只测延迟：通过条目出口（代理或直连）向 {base}/v1/models
-// 发一个**不带鉴权**的 GET，等到响应头就断开。计时覆盖 DNS + TCP + TLS + 首包；
-// 拿到任何 HTTP 响应都算可达。不消耗配额、不需要 key、不判断状态码。
-func (s *AccountTestService) measureBaseURLLatency(ctx context.Context, account *Account, rawURL string) UpstreamBaseURLLatency {
-	result := UpstreamBaseURLLatency{URL: rawURL}
-
-	// 打 API 的模型列表路径而不是根路径：根路径在纯 API 主机上常常没有页面（404），
-	// 而 /v1/models 未带鉴权会返回 401，能同时证明「主机可达 + 接口路径存在」。
-	requestCtx, cancel := context.WithTimeout(ctx, upstreamBaseURLMeasureTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, buildOpenAIModelsURL(rawURL), nil)
-	if err != nil {
-		result.Error = "invalid url"
-		return result
-	}
-	req.Header.Set("Accept", "*/*")
-
-	started := time.Now()
-	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
-	result.LatencyMS = time.Since(started).Milliseconds()
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	_ = resp.Body.Close()
-	result.StatusCode = resp.StatusCode
-	// 这里只测延迟：拿到任何 HTTP 响应都算可达，状态码不参与判定。
-	result.OK = true
-	return result
 }
 
 func modelRegistryHostname(raw string) string {
@@ -862,42 +787,55 @@ func normalizeModelRegistryBaseURL(raw string) string {
 	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + path
 }
 
-func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account, allowEndpointVariants bool) ([]string, []byte, error) {
+func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account) ([]string, []byte, error) {
+	result, err := s.fetchUpstreamModelListWithObservation(ctx, account)
+	if result == nil {
+		return nil, nil, err
+	}
+	return result.Models, result.Body, err
+}
+
+func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.Context, account *Account) (*upstreamModelListFetchResult, error) {
+	started := time.Now().UTC()
+	models, body, req, err := s.fetchUpstreamModelListRequest(ctx, account)
+	result := &upstreamModelListFetchResult{Models: models, Body: body}
+	if account != nil && account.IsGrok() {
+		observation := buildGrokCatalogObservation(account, req, started, models, err)
+		result.GrokObservation = &observation
+	}
+	return result, err
+}
+
+func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, account *Account) ([]string, []byte, *http.Request, error) {
 	if s == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 	}
 	if account == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
 	}
 
 	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
-		return s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+		models, body, err := s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+		return models, body, nil, err
 	}
 
 	if s.httpUpstream == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
 	}
 
 	if account.IsGemini() && account.IsVertexServiceAccount() {
 		models, err := s.fetchVertexGeminiUpstreamModels(ctx, account)
-		return models, nil, err
+		return models, nil, nil, err
 	}
 
 	req, err := s.buildUpstreamModelsRequest(ctx, account)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	// 端点变体只在上游聚合的探测路径启用；管理端账号同步对 404/405 有独立语义
-	// （回退已配置的 model_mapping），不能被变体重试吞掉。
-	var body []byte
-	if allowEndpointVariants {
-		body, err = s.readUpstreamModelsResponseWithFallback(req, account)
-	} else {
-		body, err = s.readUpstreamModelsResponse(req, account)
-	}
+	body, err := s.readUpstreamModelsResponse(req, account)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, req, err
 	}
 
 	extractModels := extractUpstreamModelIDs
@@ -906,126 +844,62 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 	}
 	models, err := extractModels(body)
 	if err != nil {
-		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+		if account.IsGrok() && errors.Is(err, errGrokCatalogEmpty) {
+			return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", err)
+		}
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
 	}
 	if len(models) == 0 {
-		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
 	}
 
-	return models, body, nil
+	return models, body, req, nil
 }
 
-// upstreamModelsMaxAttempts 是单次模型列表请求的最大尝试次数。中转站常见
-// TLS reset / 超时 / 5xx 抖动，一次失败不代表上游不可用。
-const upstreamModelsMaxAttempts = 3
-
-func upstreamModelsRetryDelay(attempt int) time.Duration {
-	switch attempt {
-	case 1:
-		return 400 * time.Millisecond
-	default:
-		return 1200 * time.Millisecond
-	}
-}
-
-func waitForRetry(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
+func (s *AccountTestService) saveGrokCatalogObservation(ctx context.Context, account *Account, observation *GrokCatalogObservation) error {
+	if s == nil || account == nil || !account.IsGrok() || account.ID <= 0 || observation == nil {
 		return nil
 	}
-}
-
-// readUpstreamModelsResponseWithFallback 先按平台原生端点请求；上游明确说端点
-// 不存在（404/405）时，再尝试常见变体（/models、去掉 /v1 再拼 /v1/models）。
-func (s *AccountTestService) readUpstreamModelsResponseWithFallback(req *http.Request, account *Account) ([]byte, error) {
-	body, err := s.readUpstreamModelsResponse(req, account)
-	if err == nil || !upstreamModelListEndpointUnsupported(err) {
-		return body, err
-	}
-	for _, candidate := range alternateUpstreamModelsURLs(req.URL.String()) {
-		altReq, buildErr := cloneRequestWithURL(req, candidate)
-		if buildErr != nil {
-			continue
-		}
-		if altBody, altErr := s.readUpstreamModelsResponse(altReq, account); altErr == nil {
-			return altBody, nil
-		}
-	}
-	return body, err
-}
-
-// alternateUpstreamModelsURLs 给出模型列表端点的常见变体（去重、保持顺序）。
-func alternateUpstreamModelsURLs(primary string) []string {
-	parsed, err := url.Parse(primary)
+	snap, err := PersistGrokCatalogObservation(ctx, s.accountRepo, account.ID, *observation)
 	if err != nil {
-		return nil
+		return err
 	}
-	root := strings.TrimRight(parsed.Path, "/")
-	switch {
-	case strings.HasSuffix(root, "/v1/models"):
-		root = strings.TrimSuffix(root, "/v1/models")
-	case strings.HasSuffix(root, "/models"):
-		root = strings.TrimSuffix(root, "/models")
-	case strings.HasSuffix(root, "/v1"):
-		root = strings.TrimSuffix(root, "/v1")
-	}
-	candidates := []string{root + "/models", root + "/v1/models"}
-	seen := map[string]struct{}{primary: {}}
-	out := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		parsedCopy := *parsed
-		parsedCopy.Path = candidate
-		parsedCopy.RawPath = ""
-		parsedCopy.Fragment = ""
-		raw := parsedCopy.String()
-		if _, ok := seen[raw]; ok {
-			continue
-		}
-		seen[raw] = struct{}{}
-		out = append(out, raw)
-	}
-	return out
+	rememberGrokObservedSnapshot(account, snap)
+	return nil
 }
 
-func cloneRequestWithURL(req *http.Request, rawURL string) (*http.Request, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
+func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account *Account, observation *GrokCatalogObservation) {
+	if err := s.saveGrokCatalogObservation(ctx, account, observation); err != nil {
+		slog.Warn("grok model catalog observation was not saved",
+			"account_id", upstreamModelSyncAccountID(account),
+			"platform", upstreamModelSyncPlatform(account),
+			"error", err,
+		)
 	}
-	clone := req.Clone(req.Context())
-	clone.URL = parsed
-	clone.Host = ""
-	return clone, nil
 }
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
-// 传输错误、429 与 5xx 按指数退避重试，最多 upstreamModelsMaxAttempts 次。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
 	var lastErr error
 	for attempt := 1; attempt <= upstreamModelsMaxAttempts; attempt++ {
-		if attempt > 1 {
-			if err := waitForRetry(req.Context(), upstreamModelsRetryDelay(attempt-1)); err != nil {
-				return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
-			}
-		}
 		body, retryable, err := s.readUpstreamModelsResponseOnce(req, account)
 		if err == nil {
 			return body, nil
 		}
 		lastErr = err
-		if !retryable {
-			return nil, err
+		if !retryable || attempt == upstreamModelsMaxAttempts {
+			break
+		}
+		if werr := waitForRetry(req.Context(), upstreamModelsRetryDelay(attempt)); werr != nil {
+			break
 		}
 	}
 	return nil, lastErr
 }
 
+// readUpstreamModelsResponseOnce 发送一次模型列表请求；retryable 表示 429/5xx 或传输错误，可重试。
 func (s *AccountTestService) readUpstreamModelsResponseOnce(req *http.Request, account *Account) ([]byte, bool, error) {
-	resp, err := s.doUpstreamModelsRequest(req.Clone(req.Context()), upstreamModelsProxyURL(account), account)
+	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	if err != nil {
 		return nil, true, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
@@ -1244,7 +1118,7 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 			}
 		}
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1315,7 +1189,7 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 		setAnthropicAPIKeyAuthHeader(req.Header, account, apiKeyAuthToken, normalizedBaseURL)
 	}
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1383,6 +1257,9 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 	// 列表同步需使用 OpenAI 格式 base（供应商 × 模式默认）。
 	baseURL := account.GetOpenAIFormatBaseURL()
 	if strings.TrimSpace(baseURL) == "" {
+		if account.IsMultiProtocolAPIKey() {
+			return nil, newUpstreamModelSyncConfigError("No OpenAI base URL is configured for this account", nil)
+		}
 		baseURL = "https://api.openai.com"
 	}
 	normalizedBaseURL, err := validateBaseURL(baseURL)
@@ -1397,7 +1274,7 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1458,7 +1335,7 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	req.Header.Set("User-Agent", identity.userAgent)
 	req.Header.Set("Version", identity.version)
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
-	credentialAccount.ApplyHeaderOverrides(req.Header)
+	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	return req, nil
 }
@@ -1592,10 +1469,7 @@ func buildVertexPublisherModelsURL(location, pageToken string) (string, error) {
 	if !vertexLocationPattern.MatchString(location) {
 		return "", fmt.Errorf("invalid vertex location: %s", location)
 	}
-	host := location + "-aiplatform.googleapis.com"
-	if location == "global" {
-		host = vertexGlobalHost
-	}
+	host := vertexAPIHost(location)
 	query := url.Values{"pageSize": []string{strconv.Itoa(vertexPublisherModelsPageSize)}}
 	if pageToken != "" {
 		query.Set("pageToken", pageToken)
@@ -1660,7 +1534,7 @@ func extractUpstreamModelIDs(body []byte) ([]string, error) {
 }
 
 func extractGrokUpstreamModelIDs(body []byte) ([]string, error) {
-	return extractUpstreamModelIDsWithSelector(body, grokUpstreamModelEntryID)
+	return parseGrokCatalogModelIDs(body)
 }
 
 func extractUpstreamModelCatalog(body []byte, grok bool) ([]string, map[string]UpstreamModelMetadata, error) {
@@ -1882,7 +1756,7 @@ func normalizeCodexInputModalities(modalities []string) []string {
 	normalized := make([]string, 0, len(modalities))
 	for _, modality := range modalities {
 		modality = strings.ToLower(strings.TrimSpace(modality))
-		if modality != "text" && modality != "image" {
+		if modality != "text" && modality != "image" && modality != "audio" {
 			continue
 		}
 		if _, exists := seen[modality]; exists {
@@ -1992,4 +1866,179 @@ func dedupeAndSortModelIDs(models []string) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+// UpstreamBaseURLLatency 是一个候选接入地址的测速结果。
+type UpstreamBaseURLLatency struct {
+	URL        string `json:"url"`
+	OK         bool   `json:"ok"`
+	LatencyMS  int64  `json:"latency_ms"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+const (
+	upstreamBaseURLMeasureTimeout = 10 * time.Second
+	upstreamBaseURLMeasureLimit   = 10
+)
+
+// MeasureBaseURLLatencies 并发测每个候选地址：拿到任意 HTTP 响应即算可达（401/404 也算，
+// 说明网络通），只记录耗时；传输错误算失败。结果按输入顺序返回。
+func (s *AccountTestService) MeasureBaseURLLatencies(ctx context.Context, account *Account, urls []string) []UpstreamBaseURLLatency {
+	results := make([]UpstreamBaseURLLatency, len(urls))
+	if s == nil || account == nil {
+		for i, u := range urls {
+			results[i] = UpstreamBaseURLLatency{URL: u, Error: "account test service is not configured"}
+		}
+		return results
+	}
+	if len(urls) > upstreamBaseURLMeasureLimit {
+		urls = urls[:upstreamBaseURLMeasureLimit]
+		results = results[:upstreamBaseURLMeasureLimit]
+	}
+	var wg sync.WaitGroup
+	for i, rawURL := range urls {
+		wg.Add(1)
+		go func(index int, candidate string) {
+			defer wg.Done()
+			results[index] = s.measureBaseURLLatency(ctx, account, candidate)
+		}(i, rawURL)
+	}
+	wg.Wait()
+	return results
+}
+
+// measureBaseURLLatency 只测延迟：通过条目出口（代理或直连）向 {base}/v1/models
+// 发一个不带鉴权的 GET，等到响应头就断开。
+func (s *AccountTestService) measureBaseURLLatency(ctx context.Context, account *Account, rawURL string) UpstreamBaseURLLatency {
+	result := UpstreamBaseURLLatency{URL: rawURL}
+	requestCtx, cancel := context.WithTimeout(ctx, upstreamBaseURLMeasureTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, buildOpenAIModelsURL(rawURL), nil)
+	if err != nil {
+		result.Error = "invalid url"
+		return result
+	}
+	req.Header.Set("Accept", "*/*")
+	started := time.Now()
+	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	result.LatencyMS = time.Since(started).Milliseconds()
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	_ = resp.Body.Close()
+	result.StatusCode = resp.StatusCode
+	result.OK = true
+	return result
+}
+
+// upstreamCatalogProviderIDsByPlatform 把平台映射到 models.dev 的 provider id。
+var upstreamCatalogProviderIDsByPlatform = map[string][]string{
+	PlatformOpenAI:    {"openai"},
+	PlatformAnthropic: {"anthropic"},
+	PlatformDeepseek:  {"deepseek"},
+	PlatformZhipu:     {"zhipuai", "zhipuai-coding-plan"},
+	PlatformKimi:      {"moonshotai", "moonshotai-cn", "kimi-code-plan-global", "kimi-code-plan-cn"},
+	PlatformMiniMax:   {"minimax", "minimax-cn", "minimax-coding-plan", "minimax-cn-coding-plan"},
+}
+
+// SuggestUpstreamModelsFromCatalog 在拿不到上游模型列表时给出 models.dev 目录候选。
+func (s *AccountTestService) SuggestUpstreamModelsFromCatalog(ctx context.Context, account *Account) ([]string, error) {
+	if s == nil || account == nil {
+		return nil, errors.New("account is required")
+	}
+	registry, err := s.fetchModelsDevRegistry(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	baseURL := account.GetOpenAIFormatBaseURL()
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = account.GetCredential("base_url")
+	}
+	providers := make([]modelsDevProvider, 0, 2)
+	if provider, ok := matchModelsDevProvider(registry, baseURL); ok {
+		providers = append(providers, provider)
+	}
+	for _, providerID := range upstreamCatalogProviderIDsByPlatform[account.Platform] {
+		if provider, ok := registry[providerID]; ok {
+			providers = append(providers, provider)
+		}
+	}
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	for _, provider := range providers {
+		for modelID := range provider.Models {
+			modelID = strings.TrimSpace(modelID)
+			if modelID == "" {
+				continue
+			}
+			if _, ok := seen[modelID]; ok {
+				continue
+			}
+			seen[modelID] = struct{}{}
+			models = append(models, modelID)
+		}
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no catalog entry for platform %s", account.Platform)
+	}
+	sort.Strings(models)
+	return models, nil
+}
+
+// upstreamModelsMaxAttempts 是单次模型列表请求的最大尝试次数（保留本 fork 的重试语义）。
+const upstreamModelsMaxAttempts = 3
+
+// alternateUpstreamModelsURLs 给出模型列表端点的常见变体（去重、保持顺序）。
+func alternateUpstreamModelsURLs(primary string) []string {
+	parsed, err := url.Parse(primary)
+	if err != nil {
+		return nil
+	}
+	root := strings.TrimRight(parsed.Path, "/")
+	switch {
+	case strings.HasSuffix(root, "/v1/models"):
+		root = strings.TrimSuffix(root, "/v1/models")
+	case strings.HasSuffix(root, "/models"):
+		root = strings.TrimSuffix(root, "/models")
+	case strings.HasSuffix(root, "/v1"):
+		root = strings.TrimSuffix(root, "/v1")
+	}
+	candidates := []string{root + "/models", root + "/v1/models"}
+	seen := map[string]struct{}{primary: {}}
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		parsedCopy := *parsed
+		parsedCopy.Path = candidate
+		parsedCopy.RawPath = ""
+		parsedCopy.Fragment = ""
+		raw := parsedCopy.String()
+		if _, ok := seen[raw]; ok {
+			continue
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func upstreamModelsRetryDelay(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 400 * time.Millisecond
+	default:
+		return 1200 * time.Millisecond
+	}
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

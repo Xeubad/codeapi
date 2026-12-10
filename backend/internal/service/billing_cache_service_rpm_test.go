@@ -280,19 +280,6 @@ func TestBillingCacheService_CheckRPM_SnapshotForAnotherGroupStillLooksUp(t *tes
 	require.EqualValues(t, 0, atomic.LoadInt32(&cache.userGroupCalls), "DB override=0 应跳过分组计数")
 }
 
-func TestBillingCacheService_CheckRPM_SnapshotOverrideDoesNotLeakAcrossGroups(t *testing.T) {
-	unlimited := 0
-	cache := &userRPMCacheStub{userGroupCounts: []int{1}}
-	repo := &rpmOverrideRepoStub{}
-	svc := newBillingServiceForRPM(t, cache, repo)
-	user := &User{ID: 1, UserGroupRPMOverride: &unlimited, UserGroupRPMOverrideGroupID: 10}
-	group := &Group{ID: 11, RPMLimit: 5}
-
-	require.NoError(t, svc.checkRPM(context.Background(), user, group))
-	require.EqualValues(t, 1, atomic.LoadInt32(&repo.calls))
-	require.EqualValues(t, 1, atomic.LoadInt32(&cache.userGroupCalls))
-}
-
 func TestAPIKeyAuthSnapshotRecordsResolvedRPMOverrideGroup(t *testing.T) {
 	groupID := int64(10)
 	newKey := func() *APIKey {

@@ -880,30 +880,50 @@ func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
+	var lastErr error
+	for attempt := 1; attempt <= upstreamModelsMaxAttempts; attempt++ {
+		body, retryable, err := s.readUpstreamModelsResponseOnce(req, account)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if !retryable || attempt == upstreamModelsMaxAttempts {
+			break
+		}
+		if werr := waitForRetry(req.Context(), upstreamModelsRetryDelay(attempt)); werr != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// readUpstreamModelsResponseOnce 发送一次模型列表请求；retryable 表示 429/5xx 或传输错误，可重试。
+func (s *AccountTestService) readUpstreamModelsResponseOnce(req *http.Request, account *Account) ([]byte, bool, error) {
 	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+		return nil, true, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+		return nil, true, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
 	}
 	if int64(len(body)) > bodyLimit {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", bodyLimit))
+		return nil, false, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", bodyLimit))
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &UpstreamModelSyncError{
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
+		return nil, retryable, &UpstreamModelSyncError{
 			Kind:       UpstreamModelSyncErrorUpstream,
 			Message:    fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode),
 			StatusCode: resp.StatusCode,
 			Err:        fmt.Errorf("upstream model list returned HTTP %d", resp.StatusCode),
 		}
 	}
-	return body, nil
+	return body, false, nil
 }
 
 // fetchVertexGeminiUpstreamModels 按账号默认区域读取 Vertex 上可用的 Gemini 模型。列表接口不接受 API Key。
@@ -1965,4 +1985,60 @@ func (s *AccountTestService) SuggestUpstreamModelsFromCatalog(ctx context.Contex
 	}
 	sort.Strings(models)
 	return models, nil
+}
+
+// upstreamModelsMaxAttempts 是单次模型列表请求的最大尝试次数（保留本 fork 的重试语义）。
+const upstreamModelsMaxAttempts = 3
+
+// alternateUpstreamModelsURLs 给出模型列表端点的常见变体（去重、保持顺序）。
+func alternateUpstreamModelsURLs(primary string) []string {
+	parsed, err := url.Parse(primary)
+	if err != nil {
+		return nil
+	}
+	root := strings.TrimRight(parsed.Path, "/")
+	switch {
+	case strings.HasSuffix(root, "/v1/models"):
+		root = strings.TrimSuffix(root, "/v1/models")
+	case strings.HasSuffix(root, "/models"):
+		root = strings.TrimSuffix(root, "/models")
+	case strings.HasSuffix(root, "/v1"):
+		root = strings.TrimSuffix(root, "/v1")
+	}
+	candidates := []string{root + "/models", root + "/v1/models"}
+	seen := map[string]struct{}{primary: {}}
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		parsedCopy := *parsed
+		parsedCopy.Path = candidate
+		parsedCopy.RawPath = ""
+		parsedCopy.Fragment = ""
+		raw := parsedCopy.String()
+		if _, ok := seen[raw]; ok {
+			continue
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func upstreamModelsRetryDelay(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 400 * time.Millisecond
+	default:
+		return 1200 * time.Millisecond
+	}
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

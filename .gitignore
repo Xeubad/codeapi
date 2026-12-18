@@ -158,6 +158,8 @@ docs/*
 !docs/codex-credits.md
 !docs/PENDING_INTENT_ROUTING_CN.md
 !docs/RESOURCE_TUNING_DEVELOPMENT_CN.md
+!docs/合并后自研功能对齐-20261210.md
+!docs/上游借鉴清单-20261210.md
 !docs/legal/
 !docs/legal/*.md
 !docs/archive/

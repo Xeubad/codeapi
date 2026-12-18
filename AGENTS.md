@@ -16,9 +16,9 @@
 - **上游更新模式（2026-10-31 起）：完全解耦 + 按需借鉴。** 不再逐提交评估、不再有「已评估到哪个 tag」的欠账概念、不执行 `git merge upstream/main`、`main` 不与 `upstream/main` 保持祖先关系。看上游只在「想知道官方最近做了什么」或「某个功能值得借鉴」时进行：值得借鉴的→分析后合并或自行实现；不值得的→直接不管。`git fetch --prune upstream` 仍是唯一允许的上游写入动作（只更新只读引用）
 - 借鉴记录：`docs/UPSTREAM_DECISIONS_CN.md` 从 2026-10-31 起由「逐提交决策台账」降级为「借鉴来源记录」——只记我们**实际拿进来**的东西（来源提交/功能、以何种方式落地、改了哪些文件、为何这样整合）。不再要求记录拒绝项，也不再用于划定评估边界
 - 二开主干：`main`，唯一长期分支，同时承担集成与生产。本 fork 单人维护、无预发环境，因此不设 `develop`
-- **`origin/main` 是唯一真相**：本地 `main` 紧跟 `origin/main`，改动提交后立即推送，不长期停留本地分叉
-- 常规二开工作直接在 `main` 上提交并推送（见「提交与推送流程」），不建功能分支。确需隔离的临时改动才建 `feature/custom-*` 分支，事后删除本地与远端分支
-- 借鉴工作分支（可选）：`borrow/<主题>`。只有当一次借鉴要动多个文件或需要先验证才决定是否落地时才建；能干净 `cherry-pick -x` 的单提交借鉴直接在 `main` 上做。验证通过后合并进 `main` 并推送；一次性分支事后删除，审计靠提交里的 `cherry picked from` 行和借鉴记录
+- **`origin/main` 是唯一真相**：本地 `main` 只做快进（`--ff-only`）对齐 `origin/main`，不在本地 `main` 上提交，不长期停留本地分叉
+- 常规二开工作走「分支 → 提交规划 → 提交 → PR」（见「提交与推送流程」）：每个主题从最新 `origin/main` 切 `<type>/<主题>` 分支（如 `feat/xxx`、`fix/xxx`、`docs/xxx`），通过 PR 合并，合并后删除本地与远端分支。不直接向 `main` 推送
+- 借鉴工作分支：`borrow/<主题>`，同样经 PR 合并进 `main`。能干净 `cherry-pick -x` 的单提交借鉴也在分支上做，审计靠提交里的 `cherry picked from` 行和借鉴记录
 - 锚点分支：`anchor/<日期>-<用途>`，在做 reset、对齐、历史重写等高风险动作前指向当时的 tip，事后保留而不是删掉
 
 不要修改 Go module path `github.com/Wei-Shaw/sub2api`，除非用户明确要求并接受全仓导入路径迁移。
@@ -27,47 +27,63 @@
 
 - 开始任何修改前，先读取 `git status --short --branch`、当前分支和相关文件，并 `git fetch --prune origin` 确认本地没有落后于 `origin/main`。分叉会让下一个会话重复产出已经存在的改动。
 - 工作区可能包含用户改动。不得丢弃、覆盖、自动暂存或自动 stash 用户改动。
-- 常规二开直接在 `main` 上提交并推送。
-- 不做 rebase、不强推（含 `main`、`borrow/*` 与 `pick/*` 历史分支）。
-- 移动或推送 tag、发布、部署仍需用户明确授权。常规 `git push origin main` 属于交付动作，按「提交与推送流程」执行。
+- 常规二开在主题分支上提交，经 PR 合并进 `main`。
+- 不做 rebase、不强推（含 `main`、主题分支、`borrow/*` 与 `pick/*` 历史分支）。
+- 移动或推送 tag、发布、部署仍需用户明确授权。推送主题分支、创建 PR 属于交付动作，按「提交与推送流程」执行；合并 PR 前须列出 PR 号、检查结果与合并方式。
 - 不使用 `git reset --hard`、`git checkout -- <file>`、`git clean` 等破坏性命令处理冲突。确需执行时，先建 `anchor/*` 锚点分支并确认锚点可达，再动手。
 - 借鉴上游内容时，冲突必须理解双方语义。无法确定原功能意图时保留工作现场并询问用户；不得为了省事先把不认同的上游改动整文件覆盖掉。
 - 上游借鉴与私有业务改动分开提交，避免一个提交混合两类目的；借鉴来的实现允许为适配本 fork 的设计而重写，不要求与上游逐行一致。
-- 未完成也提交：切换任务或结束会话前，工作区不得留下未提交改动；半成品用 `wip(<scope>): …` 提交并推送 `main`。
+- 未完成也提交：切换任务或结束会话前，工作区不得留下未提交改动；半成品用 `wip(<scope>): …` 提交并推送到主题分支（不推 `main`）。
 
 ## 提交与推送流程（定版）
 
-本节是本 fork 唯一允许的落地方式，2026-10-23 由「PR 流程」简化为「直接 push main」。单人 fork、无预发环境，PR 的 review/merge 环节与 CLA 机器人都是纯 overhead，故移除；CI（`backend-ci`、`security-scan`）由 push 触发，仍然生效。所有 `gh` 命令（如关闭 PR、查 CI）仍必须显式带 `--repo Xeubad/codeapi`——本目录 `gh` 的默认仓库是上游 `Wei-Shaw/sub2api`。
+本节是本 fork 唯一允许的落地方式：**分支 → 提交规划 → 提交 → PR → 合并**。2026-12-19 起由「直接 push main」恢复为 PR 流程：PR #9、#10、#11 已实际走 PR，PR 提供独立的 CI 检查点、合并前的回看机会和可追溯的变更说明。CI（`backend-ci`、`security-scan`）在 push 与 PR 上都会触发。所有 `gh` 命令（创建/查看/合并 PR、查 CI）必须显式带 `--repo Xeubad/codeapi`——本目录 `gh` 的默认仓库是上游 `Wei-Shaw/sub2api`。
 
-### 1. 开始前
+### 1. 开始前：切分支
 
 ```bash
 git fetch --prune origin
 git switch main
 git merge --ff-only origin/main
+git switch -c <type>/<主题>
 ```
 
-本地 `main` 必须先与 `origin/main` 一致再动手；在过时基线上改会产生分叉。
+本地 `main` 必须先与 `origin/main` 一致再切分支；在过时基线上改会产生分叉。分支名用 conventional commits 的 `<type>`（`feat`、`fix`、`docs`、`refactor`、`chore` 等）加短横线主题；一个分支只承载一个主题。
 
-### 2. 提交与自证
+### 2. 提交规划
 
-- 一个主题一个提交，跨主题拆成多个提交。
-- 提交前跑与改动匹配的验证（见 Project-Specific Change Rules）。CI 在 push 后跑 `backend-ci` 与 `security-scan`，本地只是提前发现问题。
+动手提交前，先看 `git status` 与 `git diff --stat`，写出提交清单，再逐个提交：
+
+- 一个主题一个提交，跨主题拆成多个提交；每个提交只 `git add` 自己名下的文件，禁止 `git add -A` / `git add .`。
+- 上游借鉴、私有业务改动、文档与工作日志分开提交，各自能单独回滚。
+- 清单要写明每个提交的标题、涉及文件与验证方式，复杂改动先把清单展示给用户，确认后再提交。
+- 工作区里不属于本主题的改动（含用户或并行会话的未提交改动）不纳入提交，也不 stash、不丢弃，直接在汇报里指出。
+
+### 3. 提交与自证
+
+- 提交信息标题用英文 conventional commits（`<type>(<scope>): <subject>`），正文中文，写清原因与取舍，与现有历史保持一致。
+- 提交前跑与改动匹配的验证（见 Project-Specific Change Rules），`git diff --cached --check` 必须通过。CI 在 push 与 PR 上跑 `backend-ci` 与 `security-scan`，本地只是提前发现问题。
 - `golangci-lint` 是 CI 门禁：仓库 `.golangci.yml` 开了 `errcheck.check-type-assertions`，单值类型断言要写 comma-ok；gosec 会把「测试里 spawn 自身二进制」判成命令注入，按仓库既有约定逐点 `//nolint:gosec` 并写明信任边界，**不得**为此放宽生产代码的检查。
 
-### 3. 推送
+### 4. 推送与创建 PR
 
 ```bash
-git push origin main
+git push -u origin <type>/<主题>
+gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title "<type>(<scope>): <中文主题>" --body-file <PR 正文文件>
 ```
 
-提交信息标题用英文 conventional commits（`<type>(<scope>): <subject>`），正文中文，与现有历史保持一致。push 后若 CI 红了，修完用新提交重推，不要 amend 已推送的提交。
+- PR 标题沿用 conventional commits 前缀，主题可用中文。
+- PR 正文按 `pr` 技能模板：`Summary`（用图、diff 或树说明改动）、`Evidence`（Before/After，写实际命令输出，没跑的写「未运行」）、`Merge Danger`（`Door`: one-way / two-way，`Blast Radius`）。
+- 推送后若 CI 红了，修完用新提交推到同一分支，不要 amend 或强推已推送的提交。
 
-### 4. 收口
+### 5. 合并与收口
 
-推送后补当天 `docs/WORK_LOG_CN.md` 条目（见 Work Log）。工作区不得留未提交改动。
+- 合并前确认全部检查为绿。红的检查必须在 PR 正文里写明原因、是否与本次改动相关；已知的既有失败（例如 `main` 上持续失败的 `security-scan`）不得被写成「通过」。
+- **合并方式用 merge commit，不用 squash、不用 rebase**：`gh pr merge <号> --repo Xeubad/codeapi --merge`。这样提交 SHA 在合并后保持不变，`git branch -d` 能直接删除已合并分支，工作日志里记的 SHA 也不会失效。
+- 合并后：`git fetch --prune origin`，`git switch main && git merge --ff-only origin/main`，删除本地与远端主题分支。
+- 补当天 `docs/WORK_LOG_CN.md` 条目（见 Work Log）：可放在同一个 PR 里，也可在合并后另开 `docs/worklog-<日期>` 的 PR。工作区不得留未提交改动。
 
-### 5. 高风险动作之前
+### 6. 高风险动作之前
 
 执行 `git reset --hard`、把本地 `main` 对齐远端、改动已发布迁移、动锁文件之前，先打锚点：
 
@@ -104,7 +120,7 @@ git diff --stat origin/main main                        # 内容差异，逐文�
 - “采纳”
 - “按方案执行”
 
-该授权允许：落地清单中列出的功能（`cherry-pick -x` 或按本 fork 的设计重写）、解决确定性冲突、跑验证、把结果提交进 `main` 并推送 `origin main`。它不授权：打 tag、发布或部署。清单未列出的内容不得顺手搬进来；用户对单个功能的取舍有最终决定权。
+该授权允许：落地清单中列出的功能（`cherry-pick -x` 或按本 fork 的设计重写）、解决确定性冲突、跑验证、把结果提交到借鉴分支、推送并创建 PR。它不授权：合并 PR 以外的发布动作、打 tag、发布或部署。清单未列出的内容不得顺手搬进来；用户对单个功能的取舍有最终决定权。
 
 如果用户一开始明确说“拉取、分析并确认后采纳”，仍必须在分析报告后停在确认门，不得把最初请求当作提前确认。**不得把「上游又出了新版本」当成本 fork 的待办**：不借鉴就不产生任何工作项。
 
@@ -126,11 +142,11 @@ git diff --stat origin/main main                        # 内容差异，逐文�
 ## 借鉴落地步骤（用户确认后）
 
 1. 重新检查工作区、本地 `main` 与 `origin/main`。若工作区变脏（含并行会话的改动）或所依据的上游内容已变化，停止并重新出清单；旧确认失效。
-2. 单提交能干净搬运的，直接在 `main` 上 `git cherry-pick -x <sha>`（保留出处行）；需要改写或多文件整合的，建 `borrow/<主题>` 分支，按本 fork 的设计实现。冲突必须理解双方语义后解决，禁止整文件 `ours/theirs` 覆盖。放弃清单中已列出的功能必须停下说明原因，经用户同意后在借鉴记录里留痕。
+2. 单提交能干净搬运的，在借鉴分支上 `git cherry-pick -x <sha>`（保留出处行）；需要改写或多文件整合的，同样在 `borrow/<主题>` 分支按本 fork 的设计实现。冲突必须理解双方语义后解决，禁止整文件 `ours/theirs` 覆盖。放弃清单中已列出的功能必须停下说明原因，经用户同意后在借鉴记录里留痕。
 3. 借鉴来的功能若触及本 fork 不存在的上下文（上游改了我们没有的代码），按本 fork 的结构重新设计或直接标为不适用，不强行搬运。
 4. 特别检查：迁移文件名与 SHA、Ent schema/生成代码、锁文件、配置默认值与前端嵌入产物；依赖变化用 `go mod tidy` / `pnpm install` 重建后核对 diff。
 5. 运行与改动匹配的验证：`git diff --check`、受影响 package 的测试、`make build`。借鉴触及调度、计费、鉴权或网关核心路径时跑完整 `make test`。
-6. 验证失败保留现场，不推送。验证通过则合并进 `main` 并推送 `origin main`，等 CI 全绿。
+6. 验证失败保留现场，不推送。验证通过则推送借鉴分支并创建 PR，等 CI 全绿后按「提交与推送流程」合并。
 7. 当天把这次借鉴写进 `docs/UPSTREAM_DECISIONS_CN.md`（来源功能/提交、落地方式、改了哪些文件、与上游的差异）并更新 `docs/WORK_LOG_CN.md`。
 
 推送前先展示将推送的远端、分支和提交范围，再执行普通 push；禁止 force push。
@@ -143,7 +159,7 @@ git diff --stat origin/main main                        # 内容差异，逐文�
 - 发布即从 `origin/main` 上已合并且 CI 全绿的 HEAD 打 tag，版本号形如 `v0.2.17-custom.1`；不给只存在于本地工作副本的提交打 tag。
 - 数字段必须严格递增：`update_service.go` 的 `parseVersion` 丢弃 `-custom.N` 后缀，更新判定只比较三段数字，同版本号的二开 tag 永远显示"无更新"。
 - 创建或推送标签、触发 Release workflow、部署前必须得到明确授权。
-- 回滚用新的前向提交完成：借鉴进来的提交用 `git revert <sha>` 回滚并推送 `main`；按本 fork 设计重写的功能则用前向提交撤销，不假设上游语义可逆。已应用的数据库迁移不可回退，必须新增前向修正迁移。
+- 回滚用新的前向提交完成：借鉴进来的提交用 `git revert <sha>` 在回滚分支上提交并走 PR 合并进 `main`；按本 fork 设计重写的功能则用前向提交撤销，不假设上游语义可逆。已应用的数据库迁移不可回退，必须新增前向修正迁移。
 
 ## Work Log
 

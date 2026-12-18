@@ -22,7 +22,7 @@
 - `docs/UPSTREAM_DECISIONS_CN.md` 由「逐提交决策台账」降级为「**借鉴来源记录**」：只记实际拿进来的东西（来源、落地方式、改动文件、与上游的差异），不再记录拒绝项，也不再用于划定「已评估到哪个 tag」；
 - 永不执行 `git merge upstream/main`：一次性合并会把「不借鉴」的内容也带进来，与解耦前提直接冲突。未来若回归 merge 模式，需作为独立决策重新评估。
 
-保留不变的硬约束：固定监听 8080 与 portguard 语义、私有迁移命名、平台自带的校验/鉴权/限流/计费一致性/审计逻辑不得弱化、`anchor/*` 锚点纪律、直接提交并推送 `main` 的落地方式。上游在这些点上做了什么，一律以本 fork 为准。
+保留不变的硬约束：固定监听 8080 与 portguard 语义、私有迁移命名、平台自带的校验/鉴权/限流/计费一致性/审计逻辑不得弱化、`anchor/*` 锚点纪律、「分支 → 提交规划 → 提交 → PR → merge commit 合并」的落地方式。上游在这些点上做了什么，一律以本 fork 为准。
 
 ## 仓库与分支
 
@@ -31,7 +31,7 @@
 | `upstream` | 官方仓库 `Wei-Shaw/sub2api` |
 | `origin` | 二开 fork `Xeubad/codeapi` |
 | `upstream/main` | 只读的官方参考镜像，不是基线也不是待办来源 |
-| `main` | 二开唯一长期分支，同时是集成分支和生产分支；常规二开直接在此提交并推送 `origin main` |
+| `main` | 二开唯一长期分支，同时是集成分支和生产分支；只通过 PR（merge commit）合并，不直接推送 |
 | `origin/main` | 唯一真相。本地改动提交后立即推送，不长期停留本地分叉 |
 | `feature/custom-*` | 确需隔离的临时改动才建，事后删除；常规工作不建分支 |
 | `borrow/<主题>` | 借鉴工作分支（可选）。只在一次借鉴跨多文件或需先验证时才建，事后删除；审计靠借鉴记录与提交里的出处行 |
@@ -47,20 +47,20 @@ upstream/main（只读参考，按需查看，不跟踪）
       |
       |  看到值得借鉴的功能 -> 分析
       v
-borrow/<主题>（可选）  或  直接 main 上 cherry-pick -x
+borrow/<主题>（在分支上 cherry-pick -x 或重写）
       |
       |  搬运 or 按本 fork 设计重写；不借鉴的什么都不发生
-      v  merge 进 main -> push origin main -> CI 全绿
+      v  推送分支 -> PR -> CI 全绿 -> merge commit 进 main
      main  ==  origin/main（唯一真相）
       ^
-      |  直接 commit -> push origin main -> CI 全绿
+      |  分支 -> 提交规划 -> 提交 -> PR -> CI 全绿 -> merge commit
 自主二开创作（功能 / UI / 修复 / 文档）
       |
       v  tag（只打在 origin/main 上已合并且 CI 绿的提交）
   vX.Y.Z-custom.N
 ```
 
-`main` 由 Agent 直接提交并推送（单人 fork，无 PR 环节）。不要对它 rebase 或 force push。
+`main` 只通过 PR 合并（单人 fork，PR 用于 CI 检查点与变更留痕，不要求他人 review）。本地 `main` 只做 `--ff-only` 对齐，不在上面提交。不要对它 rebase 或 force push。
 
 ## Agent 指令如何生效
 
@@ -143,9 +143,9 @@ Agent 会自动：
 Agent 会：
 
 1. 先证明本地 `main` 与 `origin/main` 无分叉（有分叉则打锚点对齐后再继续），并确认工作区没有并行会话的未提交改动被卷入；
-2. 能干净搬运的单提交直接在 `main` 上 `git cherry-pick -x`；需要整合或跨多文件的建 `borrow/<主题>`，按本 fork 的设计实现；
+2. 建 `borrow/<主题>` 分支：能干净搬运的单提交 `git cherry-pick -x`，需要整合或跨多文件的按本 fork 的设计实现；
 3. 解决确定性冲突（禁止整文件 `ours`/`theirs` 覆盖），跑与改动匹配的验证（触及调度/计费/鉴权/网关核心路径时跑完整 `make test`）；
-4. 合并进 `main` 并推送 `origin main`，等 CI 全绿；
+4. 推送借鉴分支并创建 PR，等 CI 全绿后用 merge commit 合并进 `main`；
 5. 把这次借鉴写入 [UPSTREAM_DECISIONS_CN.md](./UPSTREAM_DECISIONS_CN.md)（来源、落地方式、改动文件、与上游差异），收口并补工作日志。
 
 如果清单依据的上游内容或工作区状态在确认前发生变化，Agent 必须重新出清单，旧确认自动失效。清单未列出的内容不得顺手搬进来。
@@ -157,23 +157,28 @@ Agent 会：
 ```bash
 git fetch --prune origin
 git switch main && git merge --ff-only origin/main   # 先对齐基线
+git switch -c <type>/<主题>                          # 一个主题一个分支
 # ...改代码并本地验证...
+# 提交规划：先列清单（标题 / 文件 / 验证），每个提交只 add 自己的文件
 git add <files>
 git commit -m "<type>(<scope>): <subject>"
-git push origin main
-# CI 绿 -> 补工作日志
+git push -u origin <type>/<主题>
+gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title "..." --body-file <正文>
+# CI 绿 -> gh pr merge <号> --repo Xeubad/codeapi --merge -> 对齐 main、删分支 -> 补工作日志
 ```
 
 要点：
 
-- 一个主题一个提交，直接落在 `main` 并推送 `origin main`，不建功能分支、不开 PR。
+- 提交规划先于提交：先看 `git status` 与 `git diff --stat`，写出提交清单；一个主题一个提交，禁止 `git add -A`，不属于本主题的未提交改动不纳入、不 stash、不丢弃。
+- PR 标题用 conventional commits 前缀，正文按 `pr` 技能模板（Summary / Evidence / Merge Danger）。
+- 合并用 merge commit，不 squash、不 rebase：SHA 合并后不变，`git branch -d` 可直接清理分支，工作日志里的 SHA 不会失效。
 - 所有 `gh` 命令显式带 `--repo Xeubad/codeapi`，本目录里 `gh` 的默认仓库是上游。
-- 已推送的提交不 amend；CI 红了用新提交补，不重写历史。
-- 半成品也要提交（`wip(<scope>): …`）并推送，工作区不留未提交改动过夜。
+- 已推送的提交不 amend；CI 红了用新提交补到同一分支，不重写历史。红的检查要在 PR 正文写明原因，已知的既有失败不得写成「通过」。
+- 半成品也要提交（`wip(<scope>): …`）并推送到主题分支，工作区不留未提交改动过夜。
 
 ### 推送结果
 
-`git push origin main` 属于交付动作，Agent 执行前会列出目标远端和提交范围。任何情况下默认不允许 force push。
+`git push origin <分支>` 与创建 PR 属于交付动作，Agent 执行前会列出目标远端、分支和提交范围；合并 PR 前列出 PR 号、检查结果与合并方式。任何情况下默认不允许 force push。
 
 ### 发布二开版本
 
@@ -289,10 +294,10 @@ make build
 - cherry-pick 失败或搬运代价过高：保留 `borrow/*` 工作分支，不推送；按本 fork 的设计重写，或在借鉴清单里标为「不借鉴」并说明原因（不写入借鉴记录，因为它没进仓库）。
 - 测试失败：在工作分支修复或等待决策，不把失败结果推进共享分支。
 - CI 失败：在原分支补提交后重推，等 CI 重新全绿；不先合再补。
-- 工作区存在用户改动（含并行会话的未提交改动）：不自动 stash、不开始搬运；先按「未完成也提交」落成 `wip` 提交并推送 `main`，或停下来报告。改不属于本主题的共享文件前先 `git show HEAD:<file>` 比对，避免覆盖别人的在途编辑。
+- 工作区存在用户改动（含并行会话的未提交改动）：不自动 stash、不开始搬运；先按「未完成也提交」落成 `wip` 提交并推送到主题分支，或停下来报告。改不属于本主题的共享文件前先 `git show HEAD:<file>` 比对，避免覆盖别人的在途编辑。
 - 上游在确认后变化：清单依据的内容不一致时重新出清单，旧确认失效。
 - 本地 `main` 与 `origin/main` 分叉：先 `git diff --diff-filter=A --name-only origin/main main`、`git log origin/main..main`、`git diff --stat origin/main main` 三条核验；确认无独有内容后打 `anchor/*` 锚点再对齐，有独有内容则停下来报告。
-- 推送后发现问题：使用新的 revert/fix 提交并推送 `main`，不重写共享历史，不 force push。
+- 推送后发现问题：在新分支上提交 revert/fix 并走 PR 合并进 `main`，不重写共享历史，不 force push。
 
 ## 发布产物命名
 
@@ -357,7 +362,7 @@ docs(fork): update maintenance workflow
 
 历史里出现过的 `feat(custom)`、`feat(brand)`、`feat(ui)` 都合规，不要求统一改成主题名；但新提交优先具体 scope，方便 `git log --grep` 定位。
 
-落地直接经 `main`：一个主题一个提交，本地验证后直接推送 `origin main`，CI 全绿为准；不 squash、不 rebase、不 force push。
+落地经 PR：一个主题一个分支，按提交规划拆成若干提交，本地验证后推送分支并开 PR，CI 全绿后用 merge commit 合并；不 squash、不 rebase、不 force push。
 
 二开版本使用可辨识标签：
 

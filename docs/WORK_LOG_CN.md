@@ -36,6 +36,64 @@
 
 ---
 
+## 2026年12月18日
+
+**主题**：整理 PR #9、#10 合并后遗留的分支，把本地 `main` 对齐 `origin/main`
+
+### 改动
+
+- 本地 `main` 停在 PR #10 squash 前的分支 tip `2b2e91db5`，相对 `origin/main` ahead 1141、behind 1。先建锚点 `anchor/20261218-pre-squash-upstream-merge`（= `2b2e91db5`）并推送到 `origin`，再把本地 `main` 指向 `origin/main`（`d77bae9f6`）。
+- 删除已合并分支。本地删了 `merge/upstream-sub2api-20261210`、`sync/upstream-20261210`、`docs/consolidate-index`、`docs/custom-readme-cn`、`sync/upstream-20261018-b0a02a330`；远端删了 `merge/upstream-sub2api-20261210`、`docs/consolidate-index`、`docs/custom-readme-cn`、`sync/upstream-20261018-b0a02a330`。`anchor/*` 全部保留。
+- PR #10 提交信息里说要补的两篇文档（`合并后自研功能对齐-20261210.md`、`上游借鉴清单-20261210.md`）被 `.gitignore` 的 `docs/*` 白名单拦住，从未入库。本次放行并登记到 `docs/README.md` 历史研究稿。
+- 补记 2026-12-10 一节，并补上 2026-11-14 一节的产出 SHA。
+
+### 关键决策
+
+- 对齐前先做三项检查：`git diff --stat origin/main main` 为空（两边树完全一致）；本地独有的 1141 个提交就是 PR #10 squash 之前的分支历史；`sync/upstream-20261210`、`docs/consolidate-index`、`anchor/20261210-before-upstream-merge` 都是 `2b2e91db5` 的祖先。所以对齐不会丢内容。
+- PR #9、#10 是 squash 合并的，原分支提交不是 `origin/main` 的祖先，只能用 `git branch -D` 删除。为了留住上游全量合并的逐提交历史（含原合并提交 `895089411`），把锚点推到远端；删掉远端合并分支后，锚点就是这段历史在远端唯一的副本。
+- 本次 PR 用 merge commit 合并、不用 squash，这样产出 SHA 合并后不变，也符合 `FORK_MAINTENANCE_CN.md`「不 squash」的约定。
+- 未改 `AGENTS.md`、`FORK_MAINTENANCE_CN.md`。这两份文档写的是「直接推 main、不开 PR、永不 merge upstream」，但 PR #9、#10 实际走了 PR 流程，#10 还是全量 merge 上游。是否改成 PR 流程、是否承认 merge 模式，交给用户决定，本次不替用户定。
+- 根目录 `backup/`（生产数据）没有读取、移动或暂存。
+
+### 验证
+
+- 对齐后 `git status --short --branch` 显示 `## main...origin/main`，本地与远端一致。
+- `git diff --cached --check` 通过；文档白名单放行后 `git status` 能看到两篇文档。
+- 未运行代码测试或构建：本次只改文档和分支。
+- 发现 `main` 上 Security Scan 自 2026-11-16 起的定时运行持续失败；2026-12-14 那次（`d77bae9f6`）报 govulncheck 命中 6 个 Go 标准库漏洞。这是已有问题，与本次改动无关，需要单独升级 Go 工具链。
+
+### 产出
+
+- `8d23edf15` docs(maintenance): track 2026-12-10 merge alignment and borrow list
+- 本节工作日志提交与 PR merge commit 以 `origin/main` 为准。
+
+## 2026年12月10日
+
+**主题**：全量合并上游 `upstream/main` 并对齐自研功能（PR #10）
+
+> 根据 `docs/合并后自研功能对齐-20261210.md`、PR #10 及其 CI 记录于 2026-12-18 补记。
+
+### 改动
+
+- 在 `sync/upstream-20261210` 上全量合并 `upstream/main`（上游基线 `741c287a7`，合并提交 `895089411`），共 774 个上游提交，55 个文件冲突。
+- 合并后补回本 fork 的语义：模型列表 429/5xx 重试与端点变体辅助（`f3810aa4d`）；前端用户可见文案 Sub2API→CodeAPI（`91ca22ca6`）。
+- 经 `merge/upstream-sub2api-20261210` 提 PR #10，squash 合并为 `origin/main` 上的 `d77bae9f6`。
+
+### 关键决策
+
+- 冲突以上游为准（`-X theirs`），再手工回补本 fork 独有扩展。这与当时 `AGENTS.md`「永不 merge upstream」的规则不一致，属于用户当轮明确决定的策略变更；规则文档没有同步更新。
+- 回滚锚点：`anchor/20261210-before-upstream-merge`（= `a2c2f345a`，合并前 main）。
+
+### 验证
+
+- PR head `2b2e91db5`：CI、Security Scan 均 success；CLA Assistant 为 startup_failure（工作流未能启动，不是检查失败）。
+- squash 后的 `d77bae9f6` 没有触发 push CI；2026-12-14 定时 Security Scan 失败（Go 标准库漏洞）。
+- 对齐文档里的待确认项（端点变体回退、请求体读取边界、合规关卡、品牌清扫）当时未全部收口。
+
+### 产出
+
+- `d77bae9f6` merge: 全量合并上游 sub2api(upstream/main) + 自研功能对齐 (#10)
+
 ## 2026年11月14日
 
 **主题**：收敛 docs 入口并归档已落地功能研究稿
@@ -59,7 +117,7 @@
 
 ### 产出
 
-- 文档变更尚未提交；提交后补录短 SHA。
+- `afde8379b` docs(maintenance): consolidate docs index and archive landed research (#9)（PR #9 squash 合并后的 SHA）
 
 ## 2026年11月8日
 

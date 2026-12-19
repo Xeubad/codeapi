@@ -36,6 +36,29 @@
 
 ---
 
+## 2026年12月20日
+
+**主题**：Agent 自动命名主题分支并按实际差异判断版本影响
+
+### 改动
+
+- 同步 Agent 规则和维护手册，新增只读候选版本计算器与测试。
+
+### 关键决策
+
+- 分支名不决定版本；发行前从上一次正式发行按净变化取最高等级。无正式发行时从 `d0f04c4a4` 的 `0.2.28` 起算。Major 需确认，普通 PR 不打标签、不发布。
+
+### 验证
+
+- `python3 -B -m unittest discover -s .github/release-tools -p 'test_next_version.py'` 通过 3 组测试；混合等级 `patch minor none` 得到 `0.3.0`，仅 `none` 保持 `0.2.28`。本地未运行应用构建，未改产品代码。
+
+### 产出
+
+- `d8caa43db` chore(release): calculate candidate versions from reviewed changes
+- `427f243de` docs(fork): standardize branch naming and independent version decisions
+
+---
+
 ## 2026年12月18日
 
 **主题**：整理 PR #9、#10 合并后遗留的分支，把本地 `main` 对齐 `origin/main`

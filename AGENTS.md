@@ -48,7 +48,7 @@ git merge --ff-only origin/main
 git switch -c <type>/<主题>
 ```
 
-本地 `main` 必须先与 `origin/main` 一致再切分支；在过时基线上改会产生分叉。分支名用 conventional commits 的 `<type>`（`feat`、`fix`、`docs`、`refactor`、`chore` 等）加短横线主题；一个分支只承载一个主题。
+本地 `main` 必须先与 `origin/main` 一致再切分支；在过时基线上改会产生分叉。Agent 按主要目的自动命名 `<type>/<英文短横线主题>`：功能 `feat`、修复 `fix`、性能 `perf`、重构 `refactor`、文档 `docs`、维护 `chore`，上游借鉴用 `borrow`。一个分支只承载一个主题。重名先核实归属，不覆盖已有分支。分支类型不能直接决定版本。
 
 ### 2. 提交规划
 
@@ -72,7 +72,7 @@ git push -u origin <type>/<主题>
 gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title "<type>(<scope>): <中文主题>" --body-file <PR 正文文件>
 ```
 
-- PR 标题沿用 conventional commits 前缀，主题可用中文。
+- PR 标题保留 conventional commits 前缀，主题与正文用中文。列出本 PR 的版本影响（none / patch / minor / major）及理由。
 - PR 正文按 `pr` 技能模板：`Summary`（用图、diff 或树说明改动）、`Evidence`（Before/After，写实际命令输出，没跑的写「未运行」）、`Merge Danger`（`Door`: one-way / two-way，`Blast Radius`）。
 - 推送后若 CI 红了，修完用新提交推到同一分支，不要 amend 或强推已推送的提交。
 
@@ -80,7 +80,7 @@ gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title "<
 
 - 合并前确认全部检查为绿。红的检查必须在 PR 正文里写明原因、是否与本次改动相关；已知的既有失败（例如 `main` 上持续失败的 `security-scan`）不得被写成「通过」。
 - **合并方式用 merge commit，不用 squash、不用 rebase**：`gh pr merge <号> --repo Xeubad/codeapi --merge`。这样提交 SHA 在合并后保持不变，`git branch -d` 能直接删除已合并分支，工作日志里记的 SHA 也不会失效。
-- 合并后：`git fetch --prune origin`，`git switch main && git merge --ff-only origin/main`，删除本地与远端主题分支。
+- 合并后核对合并 SHA 已进入 `origin/main`，用 `gh run list --repo Xeubad/codeapi --event push --branch main --commit <合并SHA>` 回查 CI 和 Security Scan。缺失或失败先排查，不能仅凭 Merged 报完成。通过后 `git fetch --prune origin`、`git switch main && git merge --ff-only origin/main`，确认对齐，仅清理本次已合并的主题分支。
 - 补当天 `docs/WORK_LOG_CN.md` 条目（见 Work Log）：可放在同一个 PR 里，也可在合并后另开 `docs/worklog-<日期>` 的 PR。工作区不得留未提交改动。
 
 ### 6. 高风险动作之前
@@ -156,9 +156,10 @@ git diff --stat origin/main main                        # 内容差异，逐文�
 ## Release and Rollback
 
 - `main` 同时是集成分支和生产分支，不存在 `develop -> main` 提升步骤。
-- 发布即从 `origin/main` 上已合并且 CI 全绿的 HEAD 打 tag，版本号形如 `v0.2.17-custom.1`；不给只存在于本地工作副本的提交打 tag。
-- 数字段必须严格递增：`update_service.go` 的 `parseVersion` 丢弃 `-custom.N` 后缀，更新判定只比较三段数字，同版本号的二开 tag 永远显示"无更新"。
-- 创建或推送标签、触发 Release workflow、部署前必须得到明确授权。
+- CodeAPI 独立使用 SemVer，正式标签为 `vX.Y.Z`。普通开发、提交或合并 PR **不自动升版或发布**。按 [判版流程](docs/FORK_MAINTENANCE_CN.md#发布二开版本)执行，不沿用上游版本或只改后缀。
+- Agent 从本 fork 上一正式发行到本次待发 SHA 审查全部提交、实际 diff 与兼容性。无发行时用手册的固定起点。累计取最高等级计算一次：破坏兼容 major（含 0.x，先人工确认）、兼容新功能 minor、修复或性能优化 patch、仅文档或无行为变化的重构与工具维护 none。禁止只读提交前缀判版。
+- 运行 `python3 .github/release-tools/next_version.py --base <基线版本> <等级...>` 复核。准备发行时由 Agent 更新 `backend/cmd/server/VERSION`（无 v）和中文 `CHANGELOG.md`，记录独立上游基线，经主题分支和 PR 合并。none 不升版。重跑从同一发行基线计算，不能在候选上再加一次。
+- 创建或推送标签、触发 Release、部署须取得对应明确授权。仅对已合并且主线检查全绿的 `origin/main` HEAD 操作，先核对 SHA、VERSION、标签唯一性与变更范围。新提交改变范围则重新评估。发布后复核标签指向、工作流、发行状态和产物。
 - 回滚用新的前向提交完成：借鉴进来的提交用 `git revert <sha>` 在回滚分支上提交并走 PR 合并进 `main`；按本 fork 设计重写的功能则用前向提交撤销，不假设上游语义可逆。已应用的数据库迁移不可回退，必须新增前向修正迁移。
 
 ## Work Log

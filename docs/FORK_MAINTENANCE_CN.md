@@ -33,8 +33,8 @@
 | `upstream/main` | 只读的官方参考镜像，不是基线也不是待办来源 |
 | `main` | 二开唯一长期分支，同时是集成分支和生产分支；只通过 PR（merge commit）合并，不直接推送 |
 | `origin/main` | 唯一真相。本地改动提交后立即推送，不长期停留本地分叉 |
-| `feature/custom-*` | 确需隔离的临时改动才建，事后删除；常规工作不建分支 |
-| `borrow/<主题>` | 借鉴工作分支（可选）。只在一次借鉴跨多文件或需先验证时才建，事后删除；审计靠借鉴记录与提交里的出处行 |
+| `<type>/<主题>` | Agent 从对齐 `origin/main` 的本地 `main` 为每个主题创建分支。例如 `feat/vendor-ledger`、`fix/model-routing`、`perf/pool-tuning`、`docs/api-guide`、`refactor/router`、`chore/release-tools`；遇到重名不覆盖 |
+| `borrow/<主题>` | 上游借鉴也走主题分支与 PR，保留来源记录 |
 | `pick/upstream-*` | 历史遗留：2026-10-29~10-31 逐提交采纳批次的工作分支，保留作审计，不再新建 |
 | `anchor/<日期>-<用途>` | 高风险动作（reset、对齐 `main`、动已发布迁移）前的锚点，事后保留 |
 
@@ -57,7 +57,7 @@ borrow/<主题>（在分支上 cherry-pick -x 或重写）
 自主二开创作（功能 / UI / 修复 / 文档）
       |
       v  tag（只打在 origin/main 上已合并且 CI 绿的提交）
-  vX.Y.Z-custom.N
+  vX.Y.Z（需明确授权）
 ```
 
 `main` 只通过 PR 合并（单人 fork，PR 用于 CI 检查点与变更留痕，不要求他人 review）。本地 `main` 只做 `--ff-only` 对齐，不在上面提交。不要对它 rebase 或 force push。
@@ -170,7 +170,7 @@ gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title ".
 要点：
 
 - 提交规划先于提交：先看 `git status` 与 `git diff --stat`，写出提交清单；一个主题一个提交，禁止 `git add -A`，不属于本主题的未提交改动不纳入、不 stash、不丢弃。
-- PR 标题用 conventional commits 前缀，正文按 `pr` 技能模板（Summary / Evidence / Merge Danger）。
+- PR 标题保留 conventional commits 前缀，主题和正文用中文，注明版本影响和理由，正文按 `pr` 技能模板（Summary / Evidence / Merge Danger）。
 - 合并用 merge commit，不 squash、不 rebase：SHA 合并后不变，`git branch -d` 可直接清理分支，工作日志里的 SHA 不会失效。
 - 所有 `gh` 命令显式带 `--repo Xeubad/codeapi`，本目录里 `gh` 的默认仓库是上游。
 - 已推送的提交不 amend；CI 红了用新提交补到同一分支，不重写历史。红的检查要在 PR 正文写明原因，已知的既有失败不得写成「通过」。
@@ -182,15 +182,22 @@ gh pr create --repo Xeubad/codeapi --base main --head <type>/<主题> --title ".
 
 ### 发布二开版本
 
-需要发布时说：
+**Agent 分析，脚本算数，用户授权发布。** 普通 PR 只报告影响，不改产品版本。准备发行时按以下顺序执行：
 
-```text
-从当前 main 打 tag 发布 v0.2.17-custom.1
-```
+1. 运行 `git fetch --prune origin`，记录 `git rev-parse origin/main` 的待发 SHA。用 `gh api --paginate repos/Xeubad/codeapi/releases --jq '.[] | select(.draft == false and .prerelease == false) | [.published_at,.tag_name] | @tsv'` 查本 fork 上一次正式发行（按发布时间），不用本机最新 tag、上游版本或草稿。验证标签属于 origin、取其提交并核实是待发 SHA 的祖先。查询失败、标签冲突、已发版本倒退或历史不明时停止核实，不能当作首发。
+2. 若确认从未正式发布，以本次规则引入前的 `d0f04c4a4`（VERSION = `0.2.28`）为固定起点；先核实其仍在主线历史中。首发日志另列此前已有的基线能力，不把上游导入历史逐条算成新增。已有发行后只从上次正式发行计算。历史 `-custom.N` 只读数字部分，新标签不带后缀。
+3. 检查 `git log --oneline <起点SHA>..<待发SHA>` 和 `git diff <起点SHA> <待发SHA>`，复核 API、数据迁移、配置、升级路径与用户可见行为。排除已撤销或重复落地的改动。提交类型仅作线索。按净变化逐项定级：
 
-`main` 同时承担集成与生产，因此不存在 develop→main 的提升确认；但发布确认仍然独立于同步确认——同步授权不会顺带打 tag。Agent 在打 tag 前会确认 `main` HEAD 已通过完整验证、与上一个 tag 做过差异复核、并检查迁移与配置兼容性。
+| 等级 | 判断 | 以 0.2.28 为例 |
+|---|---|---|
+| major | 破坏兼容，包括 0.x，写明迁移影响，人工确认后才改文件 | 1.0.0 |
+| minor | 兼容新功能、API 扩展 | 0.3.0 |
+| patch | 兼容修复、安全修复、性能优化 | 0.2.29 |
+| none | 纯文档、内部工具维护、无行为变化的重构 | 不发版 |
 
-发布后需要知道：版本号数字段必须严格递增，`-custom.N` 后缀不参与更新判定。
+4. 将各项等级传入只读计算器，例如 `python3 .github/release-tools/next_version.py --base 0.2.28 patch minor none`。取最高等级一次，示例为 0.3.0。脚本不读 diff、不写文件、不创建标签。若已存在相同候选，复核并复用；若有其他待发版本或同名标签，先核实，不覆盖、不叠加递增。
+5. 有发行准备任务且非 none 时，Agent 在 `chore/release-x-y-z` 分支更新 `backend/cmd/server/VERSION`（例如 `0.3.0`）和根目录中文 `CHANGELOG.md`（首次创建）。记录本次功能、修复、迁移注意事项、判版依据、比较起止 SHA，以及最后一次实际纳入的上游基线和后续借鉴来源；不拿最新 upstream HEAD 冒充。提交后按中文 PR 流程合并，核对合并 SHA 和主线 push 检查。若混入新的业务变动，重算并复核授权范围。
+6. 准备版本、合并 PR 与正式发行是不同动作。获得打标签和发布授权后，确认 `origin/main` HEAD 全绿、版本与标签一致、远端标签未占用再操作。推送 v 标签会自动触发 Release，不重复手动触发。核验远端标签指向、Release 工作流、公开发行状态、对应构建模式的附件与镜像。部署另需授权。
 
 ## 上游借鉴清单应包含什么
 
@@ -307,8 +314,7 @@ make build
 - `.goreleaser.yaml` 的 `dockers` 与 `docker_manifests` 两段是**死配置**：`release_matrix.py` 在生成发布配置时把它们置空，CI 的 goreleaser 步骤还带 `--skip=docker`。其中残留的 `sub2api` 字面量不产生镜像，不要为品牌化去改这十几处。
 - Release 正文里的 `docker pull` 文案来自 `release.footer`，已改为引用 `GITHUB_REPO_NAME`，与镜像名同源，不会各说各话。
 - **二进制名 `sub2api` 不可改。** 它被 `Dockerfile.goreleaser` 的 `COPY sub2api /app/sub2api`、`release_matrix.py` 的归档名 `sub2api_{ver}_{os}_{arch}` 与 tar 成员名、`test_release_matrix.py` 的 fixture、`deploy/install.sh` 的 `SERVICE_NAME` 与 `/opt/sub2api` 共同依赖。只改「镜像名的最后一段」不影响这条链。
-- 发布标签 `v0.2.7-custom.1` 可以通过校验（`release_matrix.py` 的 `VERSION_RE` 允许 `-` 后缀），流水线会把该版本号写入 `backend/cmd/server/VERSION` 再嵌入二进制。
-- **已知后果：** `update_service.go` 的 `parseVersion` 丢弃 `-` 之后的一切且只比较三段数字，所以 `0.2.7-custom.1` 相对 `0.2.7` 判定为「无更新」，后台的更新与回滚按钮实际不会亮。当前决定是保留 `-custom.N` 命名并接受这一点：升级一律走 Git + 自行发版，不要把「一键更新」当升级通道。
+- 正式标签 `vX.Y.Z` 必须与标签提交中的 `backend/cmd/server/VERSION` 去掉 v 后一致。正常发行不得使用旧标签重发的版本不匹配例外。`update_service.go` 比较三段数字，单独增加后缀不构成升级。
 - Docker Hub 当前未启用（仓库 Actions secrets 为空），`release-images.sh` 与 goreleaser 的 DockerHub 分支恒 skip；Telegram 发布通知同样因缺少 secret 而跳过。GHCR 侧已经自洽：`release.yml` 通知里的 `GHCR_IMAGE="ghcr.io/${REPO,,}"` 与 `release-images.sh` 同源，都取仓库名。
 - 将来若启用 Docker Hub，`release-images.sh` 会自动推 `<hub>/<仓库名>`，但 `release.yml` 里还有两处字面量仍写着 `sub2api`，必须一起改：`:304` 的 `dockerhub-description` `repository:`，和 `:350` Telegram 文案里的 `DOCKER_IMAGE=`。再加上 `VersionBadge.vue` 的 `DOCKER_IMAGE`，共三处。
 
@@ -364,10 +370,6 @@ docs(fork): update maintenance workflow
 
 落地经 PR：一个主题一个分支，按提交规划拆成若干提交，本地验证后推送分支并开 PR，CI 全绿后用 merge commit 合并；不 squash、不 rebase、不 force push。
 
-二开版本使用可辨识标签：
-
-```text
-v0.2.7-custom.1
-```
+二开独立使用 `vX.Y.Z`，由 Agent 按[发布二开版本](#发布二开版本)计算。
 
 标签只打在 `origin/main` 上已合并且 CI 全绿的提交上。标签、Release、镜像发布和部署都需要独立明确授权。
